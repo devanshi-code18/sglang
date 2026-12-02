@@ -1854,8 +1854,9 @@ class Envs:
     # on links that can drive more channels.
     SGLANG_DETERMINISTIC_NCCL_NCHANNELS = EnvInt(8)
     # FlashInfer's batch-invariant kernels under the deterministic and
-    # batch-invariant modes on SM100/SM103/SM107 (the BF16 GEMM today); False
-    # returns to the previous DeepGEMM/Triton kernels.
+    # batch-invariant modes on SM100/SM103/SM107: the BF16 GEMM and, on the
+    # flashinfer attention backend, paged prefill and decode attention. False
+    # returns to the previous DeepGEMM/Triton GEMMs and FA2 attention.
     SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_KERNELS = EnvBool(True)
     SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2 = EnvBool(True)
     # ROCm CustomAllReduceV2 workspace sharing: auto, fabric or posix_fd

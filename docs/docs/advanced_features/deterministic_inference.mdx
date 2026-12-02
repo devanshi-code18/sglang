@@ -69,6 +69,8 @@ The following table shows feature compatibility for deterministic inference acro
   </tbody>
 </table>
 
+On SM100, SM103 and SM107 GPUs with a FlashInfer release that includes flashinfer#9747, the FlashInfer backend runs FlashInfer's batch-invariant attention for bf16 decoder-only models without sliding windows, so a decoded token gets the same logprob as a prefill of the same tokens. Set `SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_KERNELS=0` to keep the FA2 kernels.
+
 ## Usage
 
 ### Basic Usage
@@ -210,6 +212,9 @@ python3 -m sglang.test.test_deterministic --test-mode prefix --n-trials 50
 
 # Radix Cache Consistency mode: test radix cache determinism (cached vs uncached prefill)
 python3 -m sglang.test.test_deterministic --test-mode radix_cache
+
+# Prefill vs decode: decoded logprobs equal the logprobs of a prefill of the same tokens
+python3 -m sglang.test.test_deterministic --test-mode p_vs_d --n-trials 8
 ```
 
-Expected result: All tests should show `Unique samples: 1` (perfectly deterministic).
+Expected result: All tests should show `Unique samples: 1` (perfectly deterministic). In `p_vs_d` mode, every sequence shows `Token match` and `Logprobs match`.

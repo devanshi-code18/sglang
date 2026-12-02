@@ -5,6 +5,7 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
     get_platform,
+    get_spec,
 )
 
 """
@@ -73,8 +74,10 @@ from sglang.srt.speculative.spec_utils import (
     resolve_draft_decode_window,
 )
 from sglang.srt.utils import is_flashinfer_available, next_power_of_2
+from sglang.srt.utils.log_utils import print_info_once, print_warning_once
 
 if TYPE_CHECKING:
+    from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.layers.radix_attention import RadixAttention
     from sglang.srt.mem_cache.kv.alloc.iteration_ids import IterationIds
     from sglang.srt.model_executor.model_runner import ModelRunner
@@ -353,6 +356,78 @@ def fast_prefill_plan(
     self._plan_info = self._cached_module.plan(*args)
 
 
+# FlashInfer's batch-invariant attention class (``batch_invariant=True`` on the paged
+# wrappers) folds fixed 128-key tiles and fixed key chunks counted from key 0, so a
+# token's output does not depend on its batch, and a decode step gives the bits of the
+# prefill row of that token. The FA2 kernels used otherwise pick their query tile from
+# the batch (16 rows for a decode step, 64 or 128 for a prefill) and decode splits the
+# keys differently, so decode and prefill add the same terms in different orders.
+# The archs the class runs on (FlashInfer's own list is private: ATTENTION_ARCHS).
+_BATCH_INVARIANT_ATTENTION_ARCHS = ((10, 0), (10, 3), (10, 7))
+
+
+def _batch_invariant_attention_unsupported_reason(
+    *,
+    model: torch.nn.Module,
+    model_config: ModelConfig,
+    dtype: torch.dtype,
+    kv_cache_dtype: torch.dtype,
+    num_wrappers: int,
+    is_multimodal: bool,
+    enable_mis: bool,
+    is_dllm_model: bool,
+) -> Optional[str]:
+    """Why deterministic inference keeps the FA2 kernels, or None."""
+    from sglang.srt.layers.radix_attention import RadixAttention
+
+    if not envs.SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_KERNELS.get():
+        return "SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_KERNELS=0"
+    # Needs FlashInfer's CUDA graphs for the class (flashinfer#9747, after 0.7.6).
+    # 0.7.5.post1 also runs the class slower than FA2 on B200.
+    try:
+        from flashinfer.batch_invariant import (
+            ATTENTION_CUDA_GRAPH_WRAPPERS,
+            is_supported_device,
+        )
+    except ImportError:  # FlashInfer <= 0.7.6
+        ATTENTION_CUDA_GRAPH_WRAPPERS = ()
+    if "BatchDecodeWithPagedKVCacheWrapper" not in ATTENTION_CUDA_GRAPH_WRAPPERS:
+        return "this FlashInfer predates flashinfer#9747"
+    if not is_supported_device(
+        torch.device("cuda", torch.cuda.current_device()),
+        _BATCH_INVARIANT_ATTENTION_ARCHS,
+    ):
+        return "the GPU is not SM100, SM103 or SM107"
+    if model_config.head_dim not in (64, 128, 256) or (
+        model_config.v_head_dim != model_config.head_dim
+    ):
+        return f"head dims {model_config.head_dim}/{model_config.v_head_dim}"
+    if dtype != torch.bfloat16 or kv_cache_dtype != torch.bfloat16:
+        return "the model or the KV cache is not bf16"
+    if num_wrappers != 1:
+        return "sliding-window and cross-attention models"
+    if not model_config.is_generation or is_dllm_model:
+        return "non-causal attention (embedding and diffusion models)"
+    if is_multimodal or enable_mis:
+        return "multimodal models and multi-item scoring"
+    if get_spec().speculative_algorithm is not None:
+        return "speculative decoding"
+    # The class fixes the softmax scale at plan() and has no soft-capping.
+    layers = [m for m in model.modules() if isinstance(m, RadixAttention)]
+    if not layers:
+        return "no attention layers found"
+    if any(layer.logit_cap > 0 for layer in layers):
+        return "attention logit soft-capping"
+    if any(layer.sliding_window_size >= 0 for layer in layers):
+        return "sliding-window layers"
+    if len({layer.scaling for layer in layers}) != 1:
+        return "layers with different attention scales"
+    # The CUDA graph config is published before the attention backends are built.
+    if check_cuda_graph_backend(Phase.PREFILL, Backend.FULL):
+        return "full prefill CUDA graphs"
+    return None
+
+
 class FlashInferAttnBackend(AttentionBackend):
     """Flashinfer attention kernels."""
 
@@ -489,6 +564,11 @@ class FlashInferAttnBackend(AttentionBackend):
             )
             self.disable_cuda_graph_kv_split = True
             envs.SGLANG_FLASHINFER_WORKSPACE_SIZE.set(2048 * 1024 * 1024)
+        self._init_batch_invariant_attention(
+            model_runner,
+            skip_prefill=skip_prefill,
+            init_new_workspace=init_new_workspace,
+        )
 
         self.use_paged = envs.SGLANG_FLASHINFER_USE_PAGED.get()
         # Read by prefill_cp_unsupported_reason; the CP strategy owns the check.
@@ -596,7 +676,10 @@ class FlashInferAttnBackend(AttentionBackend):
                     BatchPrefillWithPagedKVCacheWrapper(
                         self.workspace_buffer,
                         "NHD",
-                        backend=self.prefill_backend,
+                        **{
+                            "backend": self.prefill_backend,
+                            **self._batch_invariant_kwargs,
+                        },
                     )
                 )
                 self.prefill_wrappers_verify.append(
@@ -610,8 +693,8 @@ class FlashInferAttnBackend(AttentionBackend):
                 BatchDecodeWithPagedKVCacheWrapper(
                     self.workspace_buffer,
                     "NHD",
-                    backend=self.decode_backend,
                     use_tensor_cores=self.decode_use_tensor_cores,
+                    **{"backend": self.decode_backend, **self._batch_invariant_kwargs},
                 )
             )
 
@@ -634,6 +717,64 @@ class FlashInferAttnBackend(AttentionBackend):
         self.full_cg_prefill_wrappers: Optional[
             List[BatchPrefillWithPagedKVCacheWrapper]
         ] = None
+
+    def _init_batch_invariant_attention(
+        self,
+        model_runner: ModelRunner,
+        *,
+        skip_prefill: bool,
+        init_new_workspace: bool,
+    ) -> None:
+        """Deterministic inference runs FlashInfer's batch-invariant attention where it
+        applies, so decode gives the same bits as prefill. It plans its own tiles and
+        key chunks, so the FA2 split sizes do not apply to it."""
+        self.batch_invariant_attention = False
+        # Extra constructor and plan() arguments of the batch-invariant wrappers.
+        self._batch_invariant_kwargs = {}
+        self._batch_invariant_plan_kwargs = {}
+        if not self.enable_deterministic:
+            return
+        if self.__class__ is not FlashInferAttnBackend:
+            reason = f"the {self.__class__.__name__} backend"
+        elif skip_prefill or init_new_workspace:
+            reason = "speculative-decoding draft backends"
+        else:
+            reason = _batch_invariant_attention_unsupported_reason(
+                model=model_runner.model,
+                model_config=model_runner.model_config,
+                dtype=model_runner.dtype,
+                kv_cache_dtype=self.flashinfer_kv_cache_dtype,
+                num_wrappers=self.num_wrappers,
+                is_multimodal=self.is_multimodal,
+                enable_mis=self.enable_mis,
+                is_dllm_model=self.is_dllm_model,
+            )
+        if reason is not None:
+            # Draft backends exist only next to a target backend that already warned.
+            log = (
+                print_info_once
+                if skip_prefill or init_new_workspace
+                else print_warning_once
+            )
+            log(
+                f"Deterministic FlashInfer attention keeps the FA2 kernels ({reason}): "
+                "decode logprobs will not match prefill logprobs bit for bit."
+            )
+            return
+        from sglang.srt.layers.radix_attention import RadixAttention
+
+        self.batch_invariant_attention = True
+        self.prefill_split_tile_size = None
+        self.decode_split_tile_size = None
+        self.disable_cuda_graph_kv_split = False
+        self._batch_invariant_kwargs = {"backend": "auto", "batch_invariant": True}
+        # The class fixes the softmax scale at plan(); every layer has this one.
+        sm_scale = next(
+            m.scaling
+            for m in model_runner.model.modules()
+            if isinstance(m, RadixAttention)
+        )
+        self._batch_invariant_plan_kwargs = {"sm_scale": sm_scale}
 
     def prefill_cp_unsupported_reason(self) -> Optional[str]:
         """Why zigzag prefill CP cannot run on this backend, or None if it can.
@@ -722,6 +863,7 @@ class FlashInferAttnBackend(AttentionBackend):
             kv_data_type=updater.data_type,
             non_blocking=True,
             fixed_split_size=self.prefill_split_tile_size,
+            **self._batch_invariant_plan_kwargs,
         )
         self.forward_metadata = PrefillMetadata(
             prefill_wrappers=[wrapper],
@@ -1297,12 +1439,12 @@ class FlashInferAttnBackend(AttentionBackend):
             BatchDecodeWithPagedKVCacheWrapper(
                 self.workspace_buffer,
                 "NHD",
-                backend=self.decode_backend,
                 use_cuda_graph=True,
                 use_tensor_cores=self.decode_use_tensor_cores,
                 paged_kv_indptr_buffer=self.kv_indptr[i][: num_tokens + 1],
                 paged_kv_indices_buffer=self.cuda_graph_kv_indices[i],
                 paged_kv_last_page_len_buffer=self.kv_last_page_len[:num_tokens],
+                **{"backend": self.decode_backend, **self._batch_invariant_kwargs},
             )
             for i in range(self.num_wrappers)
         ]
@@ -2063,6 +2205,7 @@ class FlashInferIndicesUpdaterDecode:
                 disable_split_kv=(
                     disable_split_kv if disable_split_kv is not None else False
                 ),
+                **self.attn_backend._batch_invariant_plan_kwargs,
                 global_override_indptr_cpu=(
                     global_override_window_indptr_cpu
                     if window_rail
@@ -2086,6 +2229,7 @@ class FlashInferIndicesUpdaterDecode:
                 disable_split_kv=(
                     disable_split_kv if disable_split_kv is not None else False
                 ),
+                **self.attn_backend._batch_invariant_plan_kwargs,
             )
 
         if locally_override:
@@ -2603,6 +2747,12 @@ class FlashInferIndicesUpdaterPrefill:
         uniform_q_len = _verify_plan_uniform_q_len(spec_info)
         if uniform_q_len is not None:
             paged_plan_kwargs["uniform_q_len"] = uniform_q_len
+
+        if self.attn_backend.batch_invariant_attention:
+            # The batch-invariant class fixes its mask and scale at plan(), not at
+            # run(); every prefill it is enabled for is causal.
+            paged_plan_kwargs["causal"] = True
+            paged_plan_kwargs.update(self.attn_backend._batch_invariant_plan_kwargs)
 
         wrapper_paged.begin_forward(
             qo_indptr,
