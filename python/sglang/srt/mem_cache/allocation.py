@@ -38,6 +38,7 @@ from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.runtime_context import attention_backends, get_parallel, get_schedule
 from sglang.srt.utils import (
+    can_launch_triton,
     is_cpu,
     is_cuda,
     is_hip,
@@ -151,10 +152,13 @@ def get_last_loc(
     prefix_lens_tensor: torch.Tensor,
 ) -> torch.Tensor:
     prefill_backend, decode_backend = attention_backends()
-    uses_triton_dispatch = prefill_backend not in (
-        "ascend",
-        "torch_native",
-    ) and decode_backend not in ("ascend", "torch_native")
+    uses_triton_dispatch = (
+        can_launch_triton(req_to_token)
+        and support_triton(prefill_backend)
+        and support_triton(decode_backend)
+        and prefill_backend != "ascend"
+        and decode_backend != "ascend"
+    )
 
     if (_is_hip or _is_npu) and uses_triton_dispatch:
         # HIP and NPU DSV4: the legacy get_last_loc_triton kernel emits a
@@ -895,6 +899,42 @@ def _device_type(batch: ScheduleBatch) -> str:
     return torch.device(batch.device).type
 
 
+def assign_req_to_token_pool_torch(
+    req_pool_indices: torch.Tensor,
+    req_to_token: torch.Tensor,
+    start_offset: torch.Tensor,
+    end_offset: torch.Tensor,
+    out_cache_loc: torch.Tensor,
+    batch_size: int,
+) -> None:
+    """Torch-native fallback for ``assign_req_to_token_pool`` when Triton is unavailable."""
+    if batch_size == 0:
+        return
+    row_indices = req_pool_indices[:batch_size].tolist()
+    starts = start_offset[:batch_size].tolist()
+    ends = end_offset[:batch_size].tolist()
+    if not (len(row_indices) == len(starts) == len(ends) == batch_size):
+        raise ValueError(
+            "assign_req_to_token_pool_torch expects at least batch_size="
+            f"{batch_size} entries, got req_pool_indices={len(row_indices)}, "
+            f"start_offset={len(starts)}, end_offset={len(ends)}"
+        )
+    out_numel = out_cache_loc.numel()
+    out_offset = 0
+    for row_idx, kv_start, kv_end in zip(row_indices, starts, ends):
+        length = kv_end - kv_start
+        if length > 0:
+            if out_offset + length > out_numel:
+                raise ValueError(
+                    "assign_req_to_token_pool_torch out_cache_loc too short: "
+                    f"need {out_offset + length}, got {out_numel}"
+                )
+            req_to_token[row_idx, kv_start:kv_end] = out_cache_loc[
+                out_offset : out_offset + length
+            ].to(req_to_token.dtype)
+            out_offset += length
+
+
 def assign_req_to_token_pool_func(
     req_pool_indices: torch.Tensor,
     req_to_token: torch.Tensor,
@@ -911,6 +951,16 @@ def assign_req_to_token_pool_func(
             end_offset,
             out_cache_loc,
             req_to_token.shape[1],
+        )
+        return
+    if not can_launch_triton(req_to_token):
+        assign_req_to_token_pool_torch(
+            req_pool_indices,
+            req_to_token,
+            start_offset,
+            end_offset,
+            out_cache_loc,
+            batch_size,
         )
         return
     assign_req_to_token_pool[(batch_size,)](

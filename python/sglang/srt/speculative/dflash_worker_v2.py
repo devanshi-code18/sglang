@@ -175,6 +175,7 @@ from sglang.srt.speculative.spec_utils import (
 )
 from sglang.srt.utils import (
     async_h2d,
+    can_launch_triton_cuda_or_oot,
     is_cuda,
     is_gfx95_supported,
     is_hip,
@@ -183,6 +184,11 @@ from sglang.srt.utils import (
 )
 
 _is_npu = is_npu()
+
+
+def _supports_dflash_triton() -> bool:
+    """Whether DFLASH should launch its GPU Triton helpers on the active platform."""
+    return is_cuda() or is_hip() or is_xpu() or can_launch_triton_cuda_or_oot()
 
 
 if TYPE_CHECKING:
@@ -856,12 +862,12 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._draft_greedy_rank_index_buf: Optional[torch.Tensor] = None
         self._draft_greedy_selected_ids_buf: Optional[torch.Tensor] = None
         self._draft_greedy_index_cap: int = 0
-        self._use_fused_kv_materialize = is_cuda() or is_hip() or is_xpu()
+        supports_gpu_triton = _supports_dflash_triton()
+        self._use_fused_kv_materialize = supports_gpu_triton
         self._fused_kv_helper: Optional[object] = None
         if self._use_fused_kv_materialize:
             self._init_fused_kv_helper()
 
-        supports_gpu_triton = is_cuda() or is_hip() or is_xpu()
         self._use_triton_prepare_block = supports_gpu_triton
         self._use_triton_accept_bonus = supports_gpu_triton
         # The legacy compact-rebuild path host-syncs twice per step (masked

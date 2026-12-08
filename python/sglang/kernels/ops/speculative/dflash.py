@@ -4,6 +4,8 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.srt.platforms.triton import can_launch_triton_cuda_or_oot
+
 
 @triton.jit
 def _prepare_dflash_mamba_commit_kernel(
@@ -557,7 +559,7 @@ def compute_dflash_correct_drafts_and_bonus(
     if block_size <= 0:
         raise ValueError(f"block_size must be positive, got {block_size}.")
 
-    if candidates.is_cuda:
+    if can_launch_triton_cuda_or_oot(candidates):
         num_correct_drafts = torch.empty(
             bs, dtype=torch.int32, device=candidates.device
         )

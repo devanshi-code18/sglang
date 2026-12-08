@@ -20,6 +20,7 @@ from sglang.srt.model_executor.runner_utils.pool import (
     borrow_graph_pool,
     graph_pool_borrow_largest_run,
 )
+from sglang.srt.platforms.triton import can_launch_triton_cuda_or_oot
 from sglang.srt.runtime_context import get_exec
 from sglang.srt.utils.device import async_d2h, is_pin_memory_available
 
@@ -90,7 +91,7 @@ def compute_row_log_normalizer(
     shift-invariant order as log-softmax; a single absolute normalizer would
     round the log_sum term away for rows with a large common offset.
     """
-    if logits.is_cuda:
+    if can_launch_triton_cuda_or_oot(logits):
         from sglang.srt.layers.logsumexp import row_logsumexp
 
         return row_logsumexp(logits)
@@ -823,7 +824,9 @@ class InputLogprobProcessor:
         split_len_token_ids = 0
 
         fused_kernel, fused_max_k = None, 0
-        if self.enable_fast_input_logprobs and pruned_states.is_cuda:
+        if self.enable_fast_input_logprobs and can_launch_triton_cuda_or_oot(
+            pruned_states
+        ):
             from sglang.srt.layers.logsumexp import (
                 FUSED_TOPK_MAX_K,
                 row_logsumexp_topk,

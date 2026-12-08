@@ -18,25 +18,51 @@ from __future__ import annotations
 import functools
 import inspect
 import logging
+import sys
+from typing import Any
 
 import triton
 
+import sglang.srt.platforms as _platforms
 from sglang.srt.environ import envs
-from sglang.srt.platforms import current_platform
+from sglang.srt.platforms.triton import (
+    _register_triton_utils_module,
+    can_launch_triton,
+    can_launch_triton_cuda_or_oot,
+)
 from sglang.srt.utils.device import is_cuda
 
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    "can_launch_triton",
+    "can_launch_triton_cuda_or_oot",
     "support_triton",
     "next_power_of_2",
     "CachedKernel",
     "cached_triton_kernel",
 ]
 
+# Exposed via module ``__getattr__`` (matching ``sglang.srt.platforms``) so
+# patches on either ``sglang.srt.platforms.current_platform`` or
+# ``sglang.srt.utils.triton_utils.current_platform`` take effect dynamically.
+current_platform: Any
+_SELF_MODULE = sys.modules[__name__]
+_register_triton_utils_module(_SELF_MODULE)
+
+
+def _active_platform() -> Any:
+    return _SELF_MODULE.current_platform
+
+
+def __getattr__(name: str) -> Any:
+    if name == "current_platform":
+        return _platforms.current_platform
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 def support_triton(backend: str) -> bool:
-    return current_platform.capabilities.supports_triton and backend not in [
+    return _active_platform().capabilities.supports_triton and backend not in [
         "torch_native",
         "intel_amx",
     ]

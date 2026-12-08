@@ -10,18 +10,41 @@ from typing import TYPE_CHECKING, Dict, List, NamedTuple, Optional
 import numpy as np
 import torch
 
+from sglang.srt.platforms.triton import can_launch_triton_cuda_or_oot
 from sglang.srt.utils.device import async_h2d_tensor, is_cuda, is_hip
 
 if TYPE_CHECKING:
     from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 
 # The torch ops serve other backends and CPU tensors, and are the kernels' reference.
-_use_triton = is_cuda() or is_hip()
-if _use_triton:
+_is_cuda = is_cuda()
+_is_hip = is_hip()
+_add_logit_bias = None
+_gather_logit_bias = None
+if _is_cuda or _is_hip:
+    from sglang.kernels.ops.sampling.logit_bias import add_logit_bias as _add_logit_bias
     from sglang.kernels.ops.sampling.logit_bias import (
-        add_logit_bias,
-        gather_logit_bias,
+        gather_logit_bias as _gather_logit_bias,
     )
+
+
+def _can_use_triton_logit_bias(tensor: torch.Tensor) -> bool:
+    return can_launch_triton_cuda_or_oot(tensor) and (
+        _is_cuda or _is_hip or can_launch_triton_cuda_or_oot()
+    )
+
+
+def _get_triton_logit_bias_ops():
+    global _add_logit_bias, _gather_logit_bias
+    if _add_logit_bias is None or _gather_logit_bias is None:
+        from sglang.kernels.ops.sampling.logit_bias import (
+            add_logit_bias,
+            gather_logit_bias,
+        )
+
+        _add_logit_bias = add_logit_bias
+        _gather_logit_bias = gather_logit_bias
+    return _add_logit_bias, _gather_logit_bias
 
 
 class LogitBiasEntries(NamedTuple):
@@ -54,7 +77,8 @@ class LogitBiasRows(NamedTuple):
     def apply(self, logits: torch.Tensor, rows_per_request: int) -> None:
         """Add each request's entries to its `rows_per_request` consecutive logits
         rows, in place."""
-        if _use_triton and logits.is_cuda:
+        if _can_use_triton_logit_bias(logits):
+            add_logit_bias, _ = _get_triton_logit_bias_ops()
             add_logit_bias(
                 logits, self.rows, self.token_ids, self.values, rows_per_request
             )
@@ -140,7 +164,8 @@ class LogitBiasStore:
         if not self.has_logit_bias_host[slots].any():
             return None
         num_entries = int(self.counts_host[slots].sum())
-        if _use_triton and offsets.is_cuda:
+        if _can_use_triton_logit_bias(offsets):
+            _, gather_logit_bias = _get_triton_logit_bias_ops()
             return LogitBiasRows(
                 *gather_logit_bias(self.buffer, offsets, counts, num_entries)
             )

@@ -21,6 +21,8 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.srt.platforms.triton import can_launch_triton_cuda_or_oot
+
 # Fused take-physical-pages + bind for the alloc fast path. Invoked ONLY when
 # `_hole_count == 0`; otherwise the slow path drains holes first (Invariant B,
 # greedy hole reuse). Caller advances `watermark_physical` and checks overflow
@@ -75,7 +77,7 @@ def alloc_bind_inplace(
     N = int(v_pages.numel())
     if N == 0:
         return torch.empty(0, dtype=torch.int64, device=v_pages.device)
-    if not v_pages.is_cuda:
+    if not can_launch_triton_cuda_or_oot(v_pages):
         # Pure-torch CPU reference for the CUDA-only kernel.
         phys_pages = torch.arange(
             start_phys, start_phys + N, dtype=torch.int64, device=v_pages.device
@@ -162,7 +164,7 @@ def free_unbind_inplace(
     if N == 0:
         return torch.empty(0, dtype=torch.int64, device=v_pages.device)
     v = v_pages.to(torch.int64)
-    if not v_pages.is_cuda:
+    if not can_launch_triton_cuda_or_oot(v_pages):
         # Pure-torch CPU reference for the CUDA-only kernel.
         phys_pages = v2p[v].clone()
         v2p.index_fill_(0, v, -1)
@@ -190,7 +192,7 @@ def bind_inplace(
         return
     v = v_pages.to(torch.int64)
     p = p_pages.to(torch.int64)
-    if not v_pages.is_cuda:
+    if not can_launch_triton_cuda_or_oot(v_pages):
         v2p[v] = p
         p2v[p] = v
         return
@@ -325,7 +327,7 @@ def translate_token_ids(
         )
     if width == 0:
         return out
-    if not loc.is_cuda:
+    if not can_launch_triton_cuda_or_oot(loc):
         # Pure-torch reference; taken by the CPU unit tests and by every
         # non-CUDA accelerator.
         big = loc.to(torch.int64)
@@ -394,7 +396,7 @@ def expand_page_mapping_kernel(
 
 def expand_page_mapping(source, target, factor):
     """Refresh a stable replicated P-page map from the live owner-page map."""
-    if not target.is_cuda:
+    if not can_launch_triton_cuda_or_oot(target):
         offsets = torch.arange(target.numel() - 1, device=target.device)
         pages = source[offsets // factor]
         target[:-1].copy_(torch.where(pages > 0, pages * factor + offsets % factor, 0))

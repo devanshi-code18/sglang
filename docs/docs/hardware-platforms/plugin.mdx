@@ -564,7 +564,7 @@ field defaults to the conservative answer.
     <tr>
       <td><code>supports_triton</code></td>
       <td><code>False</code></td>
-      <td>When False, the paged allocator and the req-to-token writers use their torch-native paths instead of Triton kernels.</td>
+      <td>Controls whether Triton kernels can launch on this platform (checked via <code>can_launch_triton()</code> / <code>support_triton()</code>). When <code>False</code>, the paged allocator, req-to-token writers, KV-page helpers, sampling, and speculative-decoding paths use their torch-native fallbacks; when <code>True</code>, out-of-tree platforms opt into pure-Triton kernels without patching <code>is_cuda()</code> / <code>.is_cuda</code> checks.</td>
     </tr>
     <tr>
       <td><code>graph_capture</code></td>

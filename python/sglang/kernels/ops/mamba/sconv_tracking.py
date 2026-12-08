@@ -9,6 +9,8 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.srt.platforms.triton import can_launch_triton_cuda_or_oot
+
 
 @triton.jit(do_not_specialize=["live_rows"])
 def _track_conv_indices_kernel(
@@ -87,9 +89,8 @@ def fill_track_conv_indices(
     assert query_start_loc.numel() == rows + 1 and track_seqlens.numel() >= live
     assert query_start_loc.is_contiguous() and track_seqlens.is_contiguous()
     assert (
-        query_start_loc.is_cuda
-        and track_seqlens.device == output.device == query_start_loc.device
-    )
+        query_start_loc.is_cuda or can_launch_triton_cuda_or_oot(query_start_loc)
+    ) and track_seqlens.device == output.device == query_start_loc.device
     if prefix_lens is not None:
         assert prefix_lens.ndim == 1 and prefix_lens.numel() >= live
         assert prefix_lens.dtype in (torch.int32, torch.int64)

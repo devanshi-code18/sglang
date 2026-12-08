@@ -8,6 +8,7 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.ops.speculative.dflash import selector_walk_triton
+from sglang.srt.platforms.triton import can_launch_triton_cuda_or_oot
 
 # Launch geometry tuned on H100 for a ~150k vocabulary; TILE * TPP is the load block.
 _TILE = 1024
@@ -114,7 +115,7 @@ def lilicorr_topk_lse(
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     # Tile pre-selection is exact: a top-k element's tile has a max at least as large,
     # so it is among the k largest-max tiles.
-    if not logits.is_cuda:
+    if not can_launch_triton_cuda_or_oot(logits):
         return _topk_lse_torch(logits, k)
 
     logits = logits.contiguous()
@@ -225,7 +226,11 @@ def lilicorr_sample_path(
     # No log-prob prior in the proposal: the head was trained without one. Greedy rows
     # report a point mass so min(1, p/q) stays the right acceptance test.
     scores = _lattice_scores(log_start, log_pair)
-    walk = selector_walk_triton if scores.is_cuda else _selector_walk_torch
+    walk = (
+        selector_walk_triton
+        if can_launch_triton_cuda_or_oot(scores)
+        else _selector_walk_torch
+    )
     return walk(
         candidate_ids=candidate_tokens,
         scores=scores,

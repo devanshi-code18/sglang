@@ -39,6 +39,7 @@ from sglang.srt.layers.cp.base import disable_cp_strategy
 from sglang.srt.managers.schedule_batch import set_mamba_track_indices_from_reqs
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.decl import STATE_PART
+from sglang.srt.platforms.triton import can_launch_triton_cuda_or_oot
 from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
@@ -959,7 +960,7 @@ def _verify_commit_step_indices(
     mamba-track interval-crossing step (-1 = no crossing; None when tracking
     is off)."""
     bs = accept_lens.shape[0]
-    if accept_index.is_cuda:
+    if can_launch_triton_cuda_or_oot(accept_index):
         from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
             fused_commit_track_indices,
         )

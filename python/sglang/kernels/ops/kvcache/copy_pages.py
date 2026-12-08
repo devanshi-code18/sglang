@@ -6,6 +6,8 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.srt.platforms.triton import can_launch_triton_cuda_or_oot
+
 
 @triton.jit
 def page_blocks(page_words, BLOCK: tl.constexpr):
@@ -75,7 +77,7 @@ def copy_pages(
     if count == 0:
         return
     assert raw.dtype == torch.uint8 and raw.is_contiguous()
-    if not raw.is_cuda:
+    if not can_launch_triton_cuda_or_oot(raw):
         env = raw[: num_pages * page_bytes].view(num_pages, page_bytes)
         env[dst_pages] = env[src_pages]
         return

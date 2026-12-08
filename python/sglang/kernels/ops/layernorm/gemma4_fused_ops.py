@@ -10,6 +10,7 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.srt.platforms.triton import can_launch_triton_cuda_or_oot
 from sglang.srt.utils import is_sm100_supported
 
 
@@ -267,7 +268,7 @@ def gemma_qkv_rmsnorm(
 
     If k and v are both None (KV-shared layer), only Q is normalized.
     """
-    assert q.is_cuda or q.is_xpu
+    assert q.is_cuda or q.is_xpu or can_launch_triton_cuda_or_oot(q)
     assert q.stride(-1) == 1, "Q's last dim must be contiguous"
     assert q_weight.shape[-1] == head_dim
     M = q.shape[0] if q.dim() >= 2 else 1
@@ -275,7 +276,15 @@ def gemma_qkv_rmsnorm(
 
     has_kv = k is not None and v is not None
     if has_kv:
-        assert (k.is_cuda and v.is_cuda) or (k.is_xpu and v.is_xpu)
+        assert (
+            (k.is_cuda and v.is_cuda)
+            or (k.is_xpu and v.is_xpu)
+            or (
+                can_launch_triton_cuda_or_oot(k)
+                and can_launch_triton_cuda_or_oot(v)
+                and k.device == v.device
+            )
+        )
         assert k.stride(-1) == 1 and v.stride(-1) == 1
         assert k_weight is not None and k_weight.shape[-1] == head_dim
 

@@ -15,6 +15,7 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.ops.kvcache.copy_pages import page_blocks, page_grid
+from sglang.srt.platforms.triton import can_launch_triton_cuda_or_oot
 
 
 @triton.jit
@@ -47,7 +48,7 @@ def zero_pages(
     if m == 0:
         return
     assert raw.dtype == torch.uint8, f"expected uint8 pool, got {raw.dtype}"
-    if not raw.is_cuda:
+    if not can_launch_triton_cuda_or_oot(raw):
         raw[: num_pages * page_bytes].view(num_pages, page_bytes)[pages] = 0
         return
     assert page_bytes % 8 == 0, f"page_bytes {page_bytes} not int64-aligned"
@@ -115,7 +116,7 @@ def bind_zero_pages(
     if m == 0:
         return torch.empty(0, dtype=torch.int64, device=device)
     assert raw.dtype == torch.uint8, f"expected uint8 pool, got {raw.dtype}"
-    if not raw.is_cuda:
+    if not can_launch_triton_cuda_or_oot(raw):
         if pages is None:
             pages = torch.arange(
                 start_page, start_page + m, dtype=torch.int64, device=device

@@ -4,6 +4,8 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.srt.platforms.triton import can_launch_triton_cuda_or_oot
+
 
 @triton.jit
 def _rmsnorm_fp32_kernel(X, W, Y, D: tl.constexpr, EPS: tl.constexpr, B: tl.constexpr):
@@ -18,7 +20,11 @@ def _rmsnorm_fp32_kernel(X, W, Y, D: tl.constexpr, EPS: tl.constexpr, B: tl.cons
 
 def rmsnorm_fp32(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
     """Match ``weight * (x.float() * rsqrt(mean(x.float()**2) + eps))``."""
-    assert x.is_cuda and x.is_contiguous() and weight.is_contiguous()
+    assert (
+        (x.is_cuda or can_launch_triton_cuda_or_oot(x))
+        and x.is_contiguous()
+        and weight.is_contiguous()
+    )
     assert x.dtype in (torch.bfloat16, torch.float32)
     assert weight.dtype in (torch.bfloat16, torch.float32)
     assert x.device == weight.device and weight.shape == (x.shape[-1],)

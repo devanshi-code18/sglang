@@ -22,6 +22,7 @@ from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.model_loader.weight_utils import get_pp_stage_load_group
+from sglang.srt.platforms.triton import can_launch_triton_cuda_or_oot
 from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
@@ -1649,7 +1650,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 ):
                     mamba_track_indices = None
 
-        if accept_lens.is_cuda:
+        if can_launch_triton_cuda_or_oot(accept_lens):
             from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
                 fused_commit_track_indices,
             )
